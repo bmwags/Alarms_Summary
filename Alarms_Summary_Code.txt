@@ -1,0 +1,642 @@
+Sub RunFullAlarmAnalysis()
+
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+
+    Dim wsSummary As Worksheet
+    On Error Resume Next
+    Set wsSummary = Sheets("Alarms Dashboard")
+    On Error GoTo 0
+
+    If wsSummary Is Nothing Then
+        Set wsSummary = Sheets.Add
+        wsSummary.Name = "Alarms Dashboard"
+    End If
+
+    Call ImportCSV
+    Call CountAlarmTriggers
+    Call CalculateAlarmDowntime
+    Call CreatePieChart
+    Call CreateCycleTimeSummary
+    Call ShooterCycle
+    Call UpdateOverallCycleSummary
+    Call CreateOverallTimePieChart
+    
+
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+
+    MsgBox "Full Alarm Analysis Complete", vbInformation
+
+End Sub
+
+' -----------------------------
+' IMPORT CSV
+' -----------------------------
+Sub ImportCSV()
+
+    Dim ws As Worksheet
+    Dim csvFile As String
+
+    Set ws = Sheets("Alarms")
+    ws.Rows("2:" & ws.Rows.Count).Clear
+
+    csvFile = Application.GetOpenFilename("CSV Files (*.csv), *.csv")
+    If csvFile = "False" Then Exit Sub
+
+    With ws.QueryTables.Add(Connection:="TEXT;" & csvFile, Destination:=ws.Range("A2"))
+        .TextFileParseType = xlDelimited
+        .TextFileCommaDelimiter = True
+        .TextFileStartRow = 2
+        .Refresh BackgroundQuery:=False
+    End With
+
+End Sub
+
+' -----------------------------
+' COUNT TRIGGERS (EXCLUDES SHOOTER)
+' -----------------------------
+Sub CountAlarmTriggers()
+
+    Dim wsData As Worksheet, wsSummary As Worksheet
+    Dim dict As Object
+    Dim i As Long, lastRow As Long
+    Dim tag As Variant, valueNum As Double
+
+    Set wsData = Sheets("Alarms")
+    Set wsSummary = Sheets("Alarms Dashboard")
+    Set dict = CreateObject("Scripting.Dictionary")
+
+    wsSummary.Cells.Clear
+    wsSummary.Range("A1:E1").Value = Array("Tag", "Trigger Count", "Total Downtime", "Avg Downtime", "% Contribution")
+
+    lastRow = wsData.Cells(wsData.Rows.Count, "E").End(xlUp).Row
+
+    For i = 2 To lastRow
+
+        If Trim(wsData.Cells(i, "D").Value) <> "B" Then
+
+            tag = Trim(wsData.Cells(i, "E").Value)
+
+            ' ? EXCLUDE SHOOTER
+            If tag = "{[RS235]Shooter_Cycle}" Then GoTo NextRow
+
+            valueNum = val(wsData.Cells(i, "G").Value)
+
+            If valueNum = 1 Then
+                If dict.exists(tag) Then
+                    dict(tag) = dict(tag) + 1
+                Else
+                    dict.Add tag, 1
+                End If
+            End If
+
+        End If
+
+NextRow:
+    Next i
+
+    Dim key As Variant, r As Long: r = 2
+
+    For Each key In dict.Keys
+        wsSummary.Cells(r, 1).Value = key
+        wsSummary.Cells(r, 2).Value = dict(key)
+        r = r + 1
+    Next key
+
+End Sub
+
+' -----------------------------
+' DOWNTIME CALC (EXCLUDES SHOOTER)
+' -----------------------------
+Sub CalculateAlarmDowntime()
+
+    Dim wsData As Worksheet
+    Dim wsSummary As Worksheet
+    Dim lastRow As Long
+    Dim i As Long
+
+    Dim dictStart As Object
+    Dim dictTotal As Object
+
+    Dim tag As String
+    Dim val As Variant
+    Dim currentTime As Date
+    Dim marker As String
+
+    Set wsData = Sheets("Alarms")
+    Set wsSummary = Sheets("Alarms Dashboard")
+
+    Set dictStart = CreateObject("Scripting.Dictionary")
+    Set dictTotal = CreateObject("Scripting.Dictionary")
+
+    lastRow = wsData.Cells(wsData.Rows.Count, "E").End(xlUp).Row
+
+    For i = 2 To lastRow
+
+        marker = Trim(wsData.Cells(i, "D").Value)
+
+        If marker <> "B" Then
+
+            tag = Trim(wsData.Cells(i, "E").Value)
+
+            ' ? EXCLUDE SHOOTER
+            If tag = "{[RS235]Shooter_Cycle}" Then GoTo NextRow
+
+            val = wsData.Cells(i, "G").Value
+            currentTime = wsData.Cells(i, "B").Value
+
+            ' START (1)
+            If val = 1 Then
+                If Not dictStart.exists(tag) Then
+                    dictStart.Add tag, currentTime
+                End If
+            End If
+
+            ' END (0)
+            If val = 0 Then
+                If dictStart.exists(tag) Then
+
+                    Dim duration As Double
+                    duration = currentTime - dictStart(tag)
+
+                    If duration < 0 Then duration = duration + 1
+                    duration = duration * 1440
+
+                    If dictTotal.exists(tag) Then
+                        dictTotal(tag) = dictTotal(tag) + duration
+                    Else
+                        dictTotal.Add tag, duration
+                    End If
+
+                    dictStart.Remove tag
+                End If
+            End If
+
+        End If
+
+NextRow:
+    Next i
+
+    Dim summaryLastRow As Long
+    summaryLastRow = wsSummary.Cells(wsSummary.Rows.Count, "A").End(xlUp).Row
+
+    Dim totalAll As Double
+
+    For i = 2 To summaryLastRow
+
+        tag = Trim(wsSummary.Cells(i, "A").Value)
+
+        If dictTotal.exists(tag) Then
+            wsSummary.Cells(i, "C").Value = dictTotal(tag) / 1440
+        Else
+            wsSummary.Cells(i, "C").Value = 0
+        End If
+
+        totalAll = totalAll + wsSummary.Cells(i, "C").Value
+
+    Next i
+
+    Dim triggerCount As Double, totalDT As Double
+
+    For i = 2 To summaryLastRow
+
+        triggerCount = wsSummary.Cells(i, "B").Value
+        totalDT = wsSummary.Cells(i, "C").Value
+
+        If triggerCount > 0 Then
+            wsSummary.Cells(i, "D").Value = totalDT / triggerCount
+        End If
+
+        If totalAll > 0 Then
+            wsSummary.Cells(i, "E").Value = totalDT / totalAll
+        End If
+
+    Next i
+
+    wsSummary.Columns("C:D").NumberFormat = "h:mm:ss"
+    wsSummary.Columns("E").NumberFormat = "0.00%"
+
+End Sub
+
+' -----------------------------
+' PIE CHART
+' -----------------------------
+Sub CreatePieChart()
+
+    Dim ws As Worksheet
+    Set ws = Sheets("Alarms Dashboard")
+
+    Dim lastRow As Long
+    lastRow = ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
+
+    Dim ch As ChartObject
+    For Each ch In ws.ChartObjects
+        ch.Delete
+    Next ch
+
+    Dim c1 As ChartObject
+    Set c1 = ws.ChartObjects.Add(0, 0, 300, 200)
+    c1.Left = ws.Range("J22").Left
+    c1.Top = ws.Range("J22").Top
+
+    With c1.Chart
+        .SetSourceData ws.Range("A1:B" & lastRow)
+        .ChartType = xlPie
+        .ChartTitle.Text = "Alarm Trigger Counts"
+        
+    With .SeriesCollection(1)
+        .ApplyDataLabels
+        .DataLabels.ShowPercentage = True
+        
+    End With
+End With
+
+End Sub
+Sub CreateCycleTimeSummary()
+
+    Dim wsData As Worksheet
+    Dim wsSummary As Worksheet
+    Dim lastRow As Long
+    Dim i As Long
+
+    Dim dictFirst As Object
+    Dim dictLast As Object
+
+    Dim d As Variant
+    Dim dt As Date
+
+    Set wsData = Sheets("Alarms")
+    Set wsSummary = Sheets("Alarms Dashboard")
+
+    Set dictFirst = CreateObject("Scripting.Dictionary")
+    Set dictLast = CreateObject("Scripting.Dictionary")
+
+    lastRow = wsData.Cells(wsData.Rows.Count, "A").End(xlUp).Row
+
+    ' -----------------------------
+    ' BUILD FIRST/LAST TIME PER DAY
+    ' -----------------------------
+    For i = 2 To lastRow
+
+        If wsData.Cells(i, "A").Value <> "" Then
+
+            d = CStr(wsData.Cells(i, "A").Value)
+            dt = wsData.Cells(i, "A").Value + wsData.Cells(i, "B").Value
+
+            If Not dictFirst.exists(d) Then
+                dictFirst.Add d, dt
+                dictLast.Add d, dt
+            Else
+                If dt < dictFirst(d) Then dictFirst(d) = dt
+                If dt > dictLast(d) Then dictLast(d) = dt
+            End If
+
+        End If
+
+    Next i
+
+    ' -----------------------------
+    ' TOTAL CYCLE TIME
+    ' -----------------------------
+    Dim totalCycle As Double
+    totalCycle = 0
+
+    For Each d In dictFirst.Keys
+
+        Dim duration As Double
+        duration = dictLast(d) - dictFirst(d)
+
+        If duration < 0 Then duration = duration + 1
+
+        totalCycle = totalCycle + duration
+
+    Next d
+
+    ' -----------------------------
+    ' TOTAL DOWNTIME (FROM DASHBOARD)
+    ' -----------------------------
+    Dim totalDowntime As Double
+    totalDowntime = 0
+
+    Dim summaryLastRow As Long
+    summaryLastRow = wsSummary.Cells(wsSummary.Rows.Count, "A").End(xlUp).Row
+
+    For i = 2 To summaryLastRow
+        totalDowntime = totalDowntime + wsSummary.Cells(i, "C").Value
+    Next i
+
+    ' -----------------------------
+    ' UPTIME
+    ' -----------------------------
+    Dim totalUptime As Double
+    totalUptime = totalCycle - totalDowntime
+    If totalUptime < 0 Then totalUptime = 0
+
+    ' -----------------------------
+    ' OUTPUT
+    ' -----------------------------
+    With wsSummary
+
+        .Range("G1").Value = "Alarm Cycle Summary"
+
+        .Range("G2").Value = "Total Cycle Time"
+        .Range("G3").Value = "Total Downtime"
+        .Range("G4").Value = "Total Uptime"
+
+        .Range("H2").Value = totalCycle
+        .Range("H3").Value = totalDowntime
+        .Range("H4").Value = totalUptime
+
+        .Range("H2:H4").NumberFormat = "[h]:mm:ss"
+
+        .Range("H3").Font.Color = RGB(255, 0, 0)
+        .Range("H4").Font.Color = RGB(0, 176, 80)
+
+        .Range("G1:H1").Font.Bold = True
+        .Range("G2:G4").Font.Bold = True
+
+        .Columns("G:H").AutoFit
+
+    End With
+
+End Sub
+' -----------------------------
+' SHOOTER CYCLE (FLIPPED LOGIC)
+' -----------------------------
+Sub ShooterCycle()
+
+    Dim wsData As Worksheet
+    Dim wsSummary As Worksheet
+    Dim lastRow As Long
+    Dim i As Long
+
+    Dim dictFirst As Object
+    Dim dictLast As Object
+
+    Dim d As Variant
+    Dim dt As Date
+
+    Dim tag As String
+    Dim val As Variant
+    Dim marker As String
+
+    Dim startTime As Date
+    Dim currentTime As Date
+    Dim totalDowntime As Double
+    Dim active As Boolean
+
+    Set wsData = Sheets("Alarms")
+    Set wsSummary = Sheets("Alarms Dashboard")
+
+    Set dictFirst = CreateObject("Scripting.Dictionary")
+    Set dictLast = CreateObject("Scripting.Dictionary")
+
+    lastRow = wsData.Cells(wsData.Rows.Count, "A").End(xlUp).Row
+
+    ' -----------------------------
+    ' BUILD FIRST/LAST TIME PER DAY (Shooter Only)
+    ' -----------------------------
+    For i = 2 To lastRow
+
+        tag = Trim(wsData.Cells(i, "E").Value)
+
+        If tag = "{[RS235]Shooter_Cycle}" Then
+
+            If wsData.Cells(i, "A").Value <> "" Then
+
+                d = CStr(wsData.Cells(i, "A").Value)
+                dt = wsData.Cells(i, "A").Value + wsData.Cells(i, "B").Value
+
+                If Not dictFirst.exists(d) Then
+                    dictFirst.Add d, dt
+                    dictLast.Add d, dt
+                Else
+                    If dt < dictFirst(d) Then dictFirst(d) = dt
+                    If dt > dictLast(d) Then dictLast(d) = dt
+                End If
+
+            End If
+        End If
+
+    Next i
+
+    ' -----------------------------
+    ' TOTAL CYCLE TIME
+    ' -----------------------------
+    Dim totalCycle As Double
+    totalCycle = 0
+
+    For Each d In dictFirst.Keys
+
+        Dim duration As Double
+        duration = dictLast(d) - dictFirst(d)
+
+        If duration < 0 Then duration = duration + 1
+
+        totalCycle = totalCycle + duration
+
+    Next d
+
+    ' -----------------------------
+    ' CALCULATE DOWNTIME (FLIPPED LOGIC)
+    ' -----------------------------
+    totalDowntime = 0
+    active = False
+
+    For i = 2 To lastRow
+
+        marker = Trim(wsData.Cells(i, "D").Value)
+
+        If marker <> "B" Then
+
+            tag = Trim(wsData.Cells(i, "E").Value)
+
+            If tag = "{[RS235]Shooter_Cycle}" Then
+
+                val = wsData.Cells(i, "G").Value
+                currentTime = wsData.Cells(i, "B").Value
+
+                ' START (0)
+                If val = 0 Then
+                    If Not active Then
+                        startTime = currentTime
+                        active = True
+                    End If
+                End If
+
+                ' END (1)
+                If val = 1 Then
+                    If active Then
+
+                        Dim dtDur As Double
+                        dtDur = currentTime - startTime
+
+                        If dtDur < 0 Then dtDur = dtDur + 1
+
+                        totalDowntime = totalDowntime + dtDur
+
+                        active = False
+                    End If
+                End If
+
+            End If
+
+        End If
+
+    Next i
+
+    ' -----------------------------
+    ' CALCULATE UPTIME
+    ' -----------------------------
+    Dim totalUptime As Double
+    totalUptime = totalCycle - totalDowntime
+
+    If totalUptime < 0 Then totalUptime = 0
+
+    ' -----------------------------
+    ' OUTPUT (MATCHES MAIN SUMMARY)
+    ' -----------------------------
+    With wsSummary
+
+        .Range("G6").Value = "Shooter Cycle Summary"
+
+        .Range("G7").Value = "Total Cycle Time"
+        .Range("G8").Value = "Total Downtime"
+        .Range("G9").Value = "Total Uptime"
+
+        .Range("H7").Value = totalCycle
+        .Range("H8").Value = totalDowntime
+        .Range("H9").Value = totalUptime
+
+        ' ? SAME formatting as main summary
+        .Range("H7:H9").NumberFormat = "[h]:mm:ss"
+
+        .Range("H8").Font.Color = RGB(255, 0, 0)     ' Red
+        .Range("H9").Font.Color = RGB(0, 176, 80)    ' Green
+
+        .Range("G6:H6").Font.Bold = True
+        .Range("G7:G9").Font.Bold = True
+
+
+    End With
+
+End Sub
+
+Sub UpdateOverallCycleSummary()
+
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets("Alarms Dashboard")
+    
+    ' Set labels in column J
+    ws.Range("J1").Value = "Overall Cycle Summary"
+    ws.Range("J2").Value = "Total Cycle Time"
+    ws.Range("J3").Value = "Total Downtime"
+    ws.Range("J4").Value = "Total Uptime"
+    ws.Range("J5").Value = "Total Idle Time"
+    
+    ' Make J1:J5 bold
+    ws.Range("J1:J5").Font.Bold = True
+    
+    
+    ' AutoFit column J
+    ws.Columns("J").AutoFit
+
+    
+    ' Set values in column K
+    ws.Range("K2").Value = ws.Range("H2").Value
+    ws.Range("K3").Value = ws.Range("H3").Value
+    ws.Range("K4").Value = ws.Range("H9").Value
+    ws.Range("K5").Value = ws.Range("H4").Value - ws.Range("H9").Value
+    
+    ' Apply time format [h]:mm:ss
+    ws.Range("K2:K5").NumberFormat = "[h]:mm:ss"
+    
+    ' Apply colors
+    ws.Range("K3").Font.Color = RGB(255, 0, 0)   ' Red
+    ws.Range("K4").Font.Color = RGB(0, 176, 80)  ' Green
+    ws.Range("K5").Font.Color = RGB(0, 0, 255)   ' Blue
+    
+    
+    ' Hide columns G and H
+    ws.Columns("G:H").Hidden = True
+
+
+End Sub
+
+Sub CreateOverallTimePieChart()
+
+    Dim ws As Worksheet
+    Set ws = Sheets("Alarms Dashboard")
+    
+  ' ----------------------------------
+    ' BUILD HELPER TABLE
+    ' ----------------------------------
+    ws.Range("M2:N5").Clear
+
+    ws.Range("M2").Value = "Category"
+    ws.Range("N2").Value = "Time"
+
+    ws.Range("M3").Value = "Downtime"
+    ws.Range("M4").Value = "Uptime"
+    ws.Range("M5").Value = "Idle Time"
+    
+     ' Make Bold
+    ws.Range("M2:M5").Font.Bold = True
+    
+    ' AutoFit column M
+    ws.Columns("M").AutoFit
+
+    ws.Range("N3").Value = ws.Range("K3").Value * 24
+    ws.Range("N4").Value = ws.Range("K4").Value * 24
+    ws.Range("N5").Value = ws.Range("K5").Value * 24
+
+    ws.Range("N3:N5").NumberFormat = "0.00 ""hrs"""
+    
+    ' Make Bold
+    ws.Range("N2").Font.Bold = True
+
+    ' Apply colors
+    ws.Range("N3").Font.Color = RGB(255, 0, 0)   ' Red
+    ws.Range("N4").Font.Color = RGB(0, 176, 80)  ' Green
+    ws.Range("N5").Font.Color = RGB(0, 0, 255)   ' Blue
+
+    ' ----------------------------------
+    ' DELETE OLD CHARTS (ONLY THIS AREA)
+    ' ----------------------------------
+    Dim ch As ChartObject
+    For Each ch In ws.ChartObjects
+        If ch.Name = "OverallTimePie" Then ch.Delete
+    Next ch
+
+    ' ----------------------------------
+    ' CREATE CHART (safe positioning)
+    ' ----------------------------------
+    Dim chartObj As ChartObject
+    Set chartObj = ws.ChartObjects.Add(0, 0, 300, 200)
+
+    chartObj.Left = ws.Range("J7").Left
+    chartObj.Top = ws.Range("J7").Top
+
+    ' ----------------------------------
+    ' BUILD PIE CHART
+    ' ----------------------------------
+With chartObj.Chart
+    .ChartType = xlPie
+    .SetSourceData Source:=ws.Range("M2:N5")
+    .ChartTitle.Text = "Overall Time Breakdown"
+
+    With .SeriesCollection(1)
+        .ApplyDataLabels
+        .DataLabels.ShowPercentage = True
+        .DataLabels.ShowValue = True
+
+        ' ? Set slice colors
+        .Points(1).Format.Fill.ForeColor.RGB = RGB(255, 0, 0)     ' Downtime = Red
+        .Points(2).Format.Fill.ForeColor.RGB = RGB(0, 176, 80)    ' Uptime = Green
+        .Points(3).Format.Fill.ForeColor.RGB = RGB(0, 112, 192)   ' Idle = Blue
+     End With
+   
+End With
+  
+End Sub
